@@ -229,9 +229,42 @@ let
         '';
       }
     );
+  # What the TUI needs to run a lesson, as JSON. String context is kept, so
+  # the file's closure includes the VM runner (with every step's prebuilt
+  # system registered), the lesson files, and the check tools (e.g. curl).
+  lessonManifest =
+    { system, lesson }:
+    let
+      pkgs = nixpkgs.legacyPackages.${system};
+      dir = lessonDir lesson;
+      meta = loadLesson lesson;
+      test = nixosDemoVM { inherit system lesson; };
+    in
+    pkgs.writeText "nixos-duck-${lesson}.json" (
+      builtins.toJSON {
+        inherit lesson;
+        inherit (meta) title;
+        vm = "${test.config.nodes.machine.system.build.vm}/bin/run-machine-vm";
+        # The node's NICs on test vlans use `-netdev vde,sock=$QEMU_VDE_SOCKET_<n>`;
+        # like the test driver, the TUI runs a vde_switch per vlan.
+        vlans = test.config.nodes.machine.virtualisation.vlans;
+        vdeSwitch = "${pkgs.vde2}/bin/vde_switch";
+        studentFlake = "${studentFlake pkgs lesson}";
+        start = "${dir}/start.nix";
+        home = map (name: {
+          inherit name;
+          path = "${dir}/${name}";
+        }) meta.home;
+        steps = map (s: {
+          inherit (s) title hostHttp questions;
+          text = builtins.readFile "${dir}/${s.text}";
+          checks = s.checks pkgs;
+        }) meta.steps;
+      }
+    );
 in
 {
-  inherit nixosDemoVM loadLesson;
+  inherit nixosDemoVM loadLesson lessonManifest;
 
   # For the student's flake: a nixosConfiguration that nixos-rebuild can switch to.
   studentSystem =

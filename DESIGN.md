@@ -179,40 +179,66 @@ host fetch timed out before step 4 and succeeded after it.
 ## 4. Runtime architecture
 
 ```
- host: nix-tutorial (tokio)                          guest (nixosDemoVM node)
- ┌────────────────────────────┐  console.sock       ┌─────────────────────────┐
- │ console task  bytes ⇄ vt100├──── hvc1 (virtcon) ─►│ getty, autologin student│
- │ probe task  backdoor proto ├──── hvc0 (virtcon) ─►│ root backdoor shell     │
- │ qmp task   lifecycle/events├──── qmp.sock         │                         │
- │ log pane   serial ttyS0    ├──── serial.sock ────►│ kernel + journal        │
- │ host checks  TCP/HTTP      ├──── hostfwd          │                         │
- │   all ─► mpsc<AppEvent> ─► update() ─► Vec<Effect>                         │
+ host: nixos-duck (tokio)                            guest (nixosDemoVM node)
+ ┌────────────────────────────┐ student-console.sock ┌─────────────────────────┐
+ │ console  bytes ⇄ vt100     ├──── ttyS1 (isa-serial)►│ getty, autologin student│
+ │ shell    backdoor protocol ├──── hvc0 (virtconsole)►│ root backdoor shell     │
+ │ qmp      quit / events     ├──── qmp                │                         │
+ │          serial.log  ◄─────┼──── ttyS0              │ kernel + journal        │
+ │ host checks  HTTP/1.0      ├──── hostfwd            │                         │
+ │   all ─► mpsc ─► engine::Model::update(Event) ─► Vec<Effect>                │
  └────────────────────────────┘                     └─────────────────────────┘
 ```
 
-- **Sockets.** The app binds them in `$XDG_RUNTIME_DIR/nix-tutorial/<id>/`
-  and QEMU connects (`server=off`) [verified on q35]. The nixosTest driver
-  itself does the same for its shell and monitor sockets.
-- **Launch.** Run the VM's `run-*-vm` script with `QEMU_OPTS` (our chardevs),
-  `NIX_DISK_IMAGE` (session disk) and `TMPDIR`. Keep `-nographic` out:
-  serial must go to `serial.sock` and the monitor must not be on stdio.
-- **Student console = `hvc1`.** A second virtconsole with a getty that
-  autologs in `student`. Test instrumentation disables getty on `ttyS0` and
-  `hvc0` (they belong to the journal and the backdoor), and `ttyS0` is busy
-  with forwarded journal output. [spike]
-- **Resize.** The pane size goes through the backdoor as
-  `stty -F /dev/hvc1 rows R cols C`, which raises SIGWINCH in the student's
-  foreground job. [spike]
-- **When checks run.** After each Enter key in the console (debounced by
-  about 1 s), after every QMP resume, and on a slow 5 s timer. The backdoor is
-  a single serial stream, so probes are queued one at a time, each with a
-  timeout. A probe that times out marks the VM "busy", not failed.
-- **Engine.** Pure `update(model, event) -> (model, Vec<Effect>)`. Events are
-  `Key`, `Resize`, `ConsoleBytes` (drawn only), `ProbeResult`,
-  `Vm(VmEvent)`, `QemuExited`, `HostCheck`, and `Tick`. Rendering happens on
-  a dirty flag, not once per byte chunk.
-- **Focus.** All keys go to the console except the prefix `Ctrl-]`, which
-  gives `a` answer a question, `h` hint, `n`/`p` step, `r` reset menu, and `q` quit.
+Implemented in `crates/nix-tutorial` (binary `nixos-duck`; one module each:
+`manifest`, `vm`, `session`, `shell`, `qmp`, `term`, `keys`, `checks`,
+`engine`, `ui`). `nix run .#lesson-1` passes it a manifest from
+`lib.lessonManifest` (VM script, student flake, home files, step texts,
+checks, questions).
+
+- **Launch** (`vm.rs`) mirrors the test driver without Python. The app runs
+  the node's `run-machine-vm` with the driver's QEMU arguments: `-chardev
+  socket,id=shell` + `virtconsole` (hvc0; the app *listens*, QEMU connects),
+  `-qmp …,server=on,wait=off`, `virtio-rng-pci`, `-serial file:serial.log`,
+  `-display none -monitor none -no-reboot`. It also sets the driver's
+  environment: `TMPDIR`/cwd = runtime dir, `USE_TMPDIR=1`, `SHARED_DIR`,
+  `NIX_DISK_IMAGE`. Each test vlan needs a `vde_switch --hub` with
+  `QEMU_VDE_SOCKET_<n>` (the driver's `vlan.py`), or QEMU refuses to start.
+  Every process (switches, the run script, virtiofsd, QEMU) shares one
+  process group, which is killed on exit and from the panic hook.
+  [verified: no leftovers after `q`]
+- **Sockets** live in `$XDG_RUNTIME_DIR/nixos-duck/<lesson>/`; disk and logs
+  live in `$XDG_STATE_HOME/nixos-duck/<lesson>/` (`vm.log`, `serial.log`).
+- **Student console = `ttyS1`**, an `isa-serial` port whose chardev QEMU
+  creates (`server=on,wait=off`) via `virtualisation.qemu.options`.
+  Virtconsoles and `-serial` don't work here: node options come *before* the
+  driver's, so a second virtconsole would become hvc0 and steal the backdoor,
+  and a `-serial` would become ttyS0. Autologin getty with
+  `TERM=xterm-256color` (template-level env; an instance drop-in shadows the
+  template's and breaks agetty). [verified in CI and the TUI]
+  - Clients must **answer `ESC[6n`**: systemd/agetty query the cursor
+    position, and parking at 32766;32766 garbles the screen otherwise.
+    `term.rs` answers from the vt100 cursor at the moment of the query.
+  - Clients must **send Enter on connect**: with `wait=off`, output while
+    nobody is connected is dropped, so the prompt may already be gone.
+- **Resize** goes through the backdoor as `stty -F /dev/ttyS1 rows R cols C`
+  (debounced 300 ms), which raises SIGWINCH in the student's foreground job.
+  [verified: `stty size` shows the pane's inner size]
+- **When checks run.** Only the current step's checks run: on a 5 s timer,
+  and 1.5 s after Enter in the console. The backdoor is one serial stream, so
+  commands are serialized, each with a guest-side `timeout`. A host-side
+  overrun marks the shell dead, because the stream is out of sync.
+- **Engine** (`engine.rs`). Pure `Model::update(Event) -> Vec<Effect>`, with
+  time passed in via events and unit tests for progression. A step is done
+  when its checks pass *and* all its questions are answered. Answers are
+  compared with the trimmed output of the question's `answerFrom` command.
+- **Keys.** Everything goes to the console except the prefix `Ctrl-]`, which
+  gives `a` answer, `n`/`p` step, `j`/`k` scroll text, `q` quit, and
+  `Ctrl-]` a literal `Ctrl-]`. Paste is forwarded, bracketed if the guest
+  asked for it.
+- **`--headless`** boots, waits for shell/QMP/console login, populates
+  `~/nixos`, resizes ttyS1, runs step 1's checks, then QMP-quits and checks
+  the process group. It's a smoke test that needs no terminal.
 
 ### Rust crates
 
@@ -221,7 +247,7 @@ host fetch timed out before step 4 and succeeded after it.
 | UI | `ratatui` 0.30, `crossterm` 0.29 (`event-stream`) |
 | Console | `tui-term` 0.3 + `vt100` **0.16** (must match tui-term) [verified] |
 | Lesson text | `tui-markdown` 0.3 with `default-features = false` (`highlight-code` pulls in C oniguruma and breaks the plain `buildRustPackage`) [verified] |
-| Runtime / wire | `tokio`, `tokio-util` `LinesCodec`, `serde_json` |
+| Runtime / wire | `tokio`, `serde_json`, `base64` |
 | QMP | in-house, about 150 lines (`qapi` was last released 2024-09) |
 | Key encoding | in-house crossterm `KeyEvent` → xterm bytes |
 
@@ -229,8 +255,8 @@ No `portable-pty` (the console is a socket) and no guest-agent crate.
 
 ## 5. Lifecycle, reboot, reset
 
-- **Reset** (`Ctrl-]` `r`): QMP `quit`, delete the session overlay qcow2,
-  re-copy `start.nix` on next boot, and restart. Boot to multi-user takes
+- **Reset** (`Ctrl-]` `r`, not implemented yet): QMP `quit`, delete the
+  session disk, and restart. Boot to multi-user takes
   about 13 s [verified in spike]. Snapshots aren't used: whether the virtiofs
   store share can be migrated depends on the virtiofsd version [spike, low
   priority].
@@ -242,12 +268,13 @@ No `portable-pty` (the console is a socket) and no guest-agent crate.
   effect, and the lesson text says so. Lessons about bootloaders and
   generations use a variant with `virtualisation.useBootLoader = true`
   (systemd-boot and the generations menu) instead. [spike]
-- **Session disk** at `$XDG_STATE_HOME/nix-tutorial/<lesson>.qcow2`, so
-  progress survives quitting the TUI.
+- **Session disk** at `$XDG_STATE_HOME/nixos-duck/<lesson>/machine.qcow2`.
+  For now it is recreated on every launch, so quitting the TUI restarts the
+  lesson. Keeping it needs the re-activation fix above.
 
 ## 6. Open items
 
-1. The `hvc1` student console and resize through the backdoor (§4).
+1. ~~Student console and resize~~: done on `ttyS1` (§4).
 2. Re-activation on boot (§5).
 3. ~~Asserting in CI that the start toplevel is equal~~: done in `nixosDemoVM`'s testScript.
 4. Internet inside the VM, exercised outside the sandbox (DNS through slirp
@@ -258,10 +285,11 @@ No `portable-pty` (the console is a socket) and no guest-agent crate.
 ## 7. Milestones
 
 0. ~~Spike: in-guest rebuild + switch with the host store~~ **done**.
-1. ~~`nixosDemoVM` + student flake~~ **done**. Next: `hvc1` console and
-   resize spike, and re-activation on boot.
-2. TUI: console pane (socket ⇄ vt100, key encoder, prefix), lesson pane, QMP
-   lifecycle, reset.
+1. ~~`nixosDemoVM` + student flake~~ **done**; ~~student console + resize~~
+   **done**. Next: re-activation on boot.
+2. ~~TUI: console pane, lesson pane, check runner, questions, QMP quit~~
+   **done** (`nix run .#lesson-1`). Remaining: reset, hints, keeping the
+   session disk.
 3. Lesson loader + check runner over the backdoor + lesson-CI generator.
    Steps and hints in `lesson.nix`.
 4. Three or four lessons: packages, a service (nginx), users, generations and
