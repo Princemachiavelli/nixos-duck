@@ -31,7 +31,7 @@
       checks = forAll (
         pkgs:
         nixpkgs.lib.mapAttrs' (lesson: _: {
-          name = "lesson-${lesson}";
+          name = lesson;
           value =
             (self.lib.nixosDemoVM {
               inherit lesson;
