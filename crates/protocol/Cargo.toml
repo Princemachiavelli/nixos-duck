@@ -1,0 +1,9 @@
+[package]
+name = "protocol"
+version.workspace = true
+edition.workspace = true
+description = "Wire types shared by the host TUI and the guest agent (newline-delimited JSON over virtio-serial)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

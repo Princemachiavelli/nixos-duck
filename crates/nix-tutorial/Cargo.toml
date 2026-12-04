@@ -1,0 +1,19 @@
+[package]
+name = "nix-tutorial"
+version.workspace = true
+edition.workspace = true
+description = "CTF-style guided tour of NixOS, driven from a ratatui TUI around a QEMU VM"
+
+[dependencies]
+protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+tui-term = "0.3"
+vt100 = "0.16" # must match tui-term's vt100, or Parser types differ
+tui-markdown = { version = "0.3", default-features = false } # highlight-code pulls syntect+onig (C); revisit

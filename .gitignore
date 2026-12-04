@@ -1,0 +1,4 @@
+/target
+/result*
+*.qcow2
+.direnv/
