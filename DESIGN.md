@@ -122,33 +122,59 @@ echo)`, then `echo ${PIPESTATUS[0]}`) directly.
 
 ## 3. Lesson format
 
-A lesson is a directory, exposed through the flake as a nixosTest-style module
-with extra `tutorial.*` metadata:
-
 ```
-lessons/apache/
-  start.nix        # copied to ~/nixos/configuration.nix
-  solution.nix     # CI only (and an optional "show me" escape hatch)
-  node.nix         # optional hidden lesson plumbing, merged into the node
-  steps/01.md …    # lesson text + hints (TODO)
-  lesson.nix       # { title; checks = pkgs: [ "shell cmd" … ]; }  (steps: TODO)
+lessons/lesson-1/
+  lesson.nix          # title, home files, steps (below)
+  start.nix           # copied to ~/nixos/configuration.nix
+  solution-1.nix …    # cumulative configuration.nix after each step (CI)
+  solution.nix        # final state
+  node.nix            # optional hidden plumbing merged into the node (e.g. port forwards)
+  www/                # extra files copied into ~/nixos (listed in `home`)
+  steps/01-….md       # the walkthrough text the TUI shows
 ```
-
-A check is a shell command that runs as root through the backdoor, with an
-expectation:
 
 ```nix
-checks = [
-  { name = "nginx running";  run = "systemctl is-active nginx"; }
-  { name = "serves hello";   run = "curl -fsS localhost | grep -q hello"; }
-  { name = "you switched";   run = "test $(readlink /run/current-system) != $(readlink /run/booted-system)"; }
-];
+# lesson.nix — file names are strings relative to the lesson dir: interpolating a
+# path value copies that single file into the store, breaking its `./www`.
+{
+  title = "Lesson 1: Host a rubber duck with Caddy";
+  home = [ "www" ];
+  steps = [
+    { title = "Enable Caddy"; text = "steps/01-enable-caddy.md"; solution = "solution-1.nix";
+      checks = pkgs: [ "systemctl is-active caddy.service" ]; }               # root shell cmds in the VM
+    { title = "Look under the hood"; text = "steps/03-inspect-systemd.md";
+      questions = [ { prompt = "Which user does the caddy service run as?";
+                      answerFrom = "systemctl show -P User caddy.service"; } ]; } # typed answer == output
+    { title = "Open the firewall"; text = "steps/04-open-the-firewall.md"; solution = "solution.nix";
+      hostHttp = [ { port = 8080; path = "/duck.svg"; contains = "<svg"; } ]; } # fetched from the host
+  ];
+}
 ```
 
-The same list produces (a) `lesson.json` for the TUI, and (b)
-`machine.succeed(run)` lines in the lesson's CI `testScript`. That keeps one
-source of truth. Host-side checks (`{ tcp = 8080; }` through `hostfwd`) are
-an extra kind.
+The check kinds:
+
+- **`checks`**: guest commands, run through the root backdoor. All must exit 0.
+- **`questions`**: the student types an answer, and it is compared with the
+  output of `answerFrom` run in the VM. This suits "go and look" steps such as
+  reading `systemctl cat`, without hardcoding volatile values like store paths.
+- **`hostHttp`**: an HTTP fetch from the host through a `forwardPorts` entry
+  in `node.nix`. Inside the VM, loopback bypasses the firewall, so firewall
+  steps can only be checked from outside.
+
+**Lesson CI** (`nix flake check`, one check per lesson directory) walks the
+lesson the way a student would:
+
+1. Populate `~/nixos` (flake, `start.nix`, `home` files) and check that an
+   untouched switch is a no-op.
+2. For each step, its checks must **fail before** it, then its `solution` is
+   applied with `nixos-rebuild switch --flake` inside the VM. The resulting
+   toplevel must equal the host's prediction, and the checks must **pass**.
+   Every answer command must produce output.
+3. The VM plumbing (backdoor, store, vlan, hostname) must still be intact.
+
+Every step's toplevel is pre-registered in the guest, so the whole walkthrough
+runs offline. `lesson-1` takes about 56 s in the VM [verified 2026-12-03]. The
+host fetch timed out before step 4 and succeeded after it.
 
 ## 4. Runtime architecture
 
@@ -186,7 +212,7 @@ an extra kind.
   `Vm(VmEvent)`, `QemuExited`, `HostCheck`, and `Tick`. Rendering happens on
   a dirty flag, not once per byte chunk.
 - **Focus.** All keys go to the console except the prefix `Ctrl-]`, which
-  gives `h` hint, `n`/`p` step, `r` reset menu, and `q` quit.
+  gives `a` answer a question, `h` hint, `n`/`p` step, `r` reset menu, and `q` quit.
 
 ### Rust crates
 

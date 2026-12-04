@@ -15,6 +15,30 @@ let
 
   lessonDir = lesson: "${self}/lessons/${lesson}";
 
+  # lessons/<l>/lesson.nix, with defaults filled in.
+  # File names (text, solution, home) are strings relative to the lesson dir.
+  #   { title; home ? [ ]; steps = [ { title; text; solution ? null;
+  #     checks ? (pkgs: [ ]); hostHttp ? [ ]; questions ? [ ]; } ]; }
+  loadLesson =
+    lesson:
+    let
+      raw = import "${lessonDir lesson}/lesson.nix";
+    in
+    raw
+    // {
+      home = raw.home or [ ];
+      steps = map (
+        s:
+        {
+          solution = null;
+          checks = _: [ ];
+          hostHttp = [ ];
+          questions = [ ];
+        }
+        // s
+      ) raw.steps;
+    };
+
   # The student's flake template; `@lesson@`/`@system@` are filled in per lesson.
   studentFlake =
     pkgs: lesson:
@@ -35,19 +59,30 @@ let
     }:
     let
       dir = lessonDir lesson;
-      meta = import "${dir}/lesson.nix";
+      meta = loadLesson lesson;
       hasNode = builtins.pathExists "${dir}/node.nix";
     in
     nixpkgs.lib.nixos.evalTest (
-      { config, hostPkgs, ... }:
+      { hostPkgs, ... }:
       let
-        solution = nixosDemoVM {
-          inherit system lesson defaults;
-          configuration = "${dir}/solution.nix";
-        };
-        solutionToplevel = solution.config.nodes.machine.system.build.toplevel;
-        checks = meta.checks hostPkgs;
-        rebuild = "su - student -c 'sudo nixos-rebuild switch --flake /home/student/nixos#machine' 2>&1";
+        toplevelFor =
+          file:
+          (nixosDemoVM {
+            inherit system lesson defaults;
+            configuration = file;
+          }).config.nodes.machine.system.build.toplevel;
+
+        # Per-step data for the CI script (and the shape the TUI will consume).
+        steps = map (s: {
+          inherit (s) title hostHttp questions;
+          checks = s.checks hostPkgs;
+          # Files are named relative to the lesson dir. Interpolating a path
+          # value would copy that one file into the store, and then its
+          # `./www` would no longer resolve.
+          solution = if s.solution == null then null else "${dir}/${s.solution}";
+          toplevel = if s.solution == null then null else "${toplevelFor "${dir}/${s.solution}"}";
+        }) meta.steps;
+        stepToplevels = lib.concatMap (s: lib.optional (s.toplevel != null) s.toplevel) steps;
       in
       {
         name = "demo-${lesson}";
@@ -67,17 +102,46 @@ let
         nodes.machine = {
           imports = [ configuration ] ++ lib.optional hasNode "${dir}/node.nix";
           # Register (not copy: the store is shared) what an offline rebuild
-          # needs in the guest's Nix DB. Only the VM runner reads this, never
-          # the toplevel, so it does not affect the student-side evaluation.
+          # needs in the guest's Nix DB: our sources and every step's prebuilt
+          # system. Only the VM runner reads this, never the toplevel, so it
+          # does not affect the student-side evaluation.
           virtualisation.additionalPaths = [
             self.outPath
             nixpkgs.outPath
-            solutionToplevel
-          ];
+          ]
+          ++ stepToplevels;
         };
 
-        # Lesson CI: what the TUI does, scripted.
+        # Lesson CI: walk the lesson the way a student would. For every step,
+        # its checks must FAIL before it and PASS after its solution, and the
+        # system the guest builds must equal the host's prediction.
         testScript = ''
+          import json, urllib.request
+
+          steps = json.loads(${builtins.toJSON (builtins.toJSON steps)})
+          home = json.loads(${builtins.toJSON (builtins.toJSON meta.home)})
+          REBUILD = "su - student -c 'sudo nixos-rebuild switch --flake /home/student/nixos#machine' 2>&1"
+
+          def switch():
+              print(machine.succeed(REBUILD))
+              return machine.succeed("readlink -f /run/current-system").strip()
+
+          def guest_ok(cmd):
+              status, out = machine.execute(cmd)
+              return status == 0
+
+          def host_ok(h):
+              url = f"http://127.0.0.1:{h['port']}{h['path']}"
+              try:
+                  with urllib.request.urlopen(url, timeout=5) as r:
+                      return h["contains"] in r.read().decode(errors="replace")
+              except Exception as e:
+                  print(f"host fetch {url}: {e!r}")
+                  return False
+
+          def step_done(s):
+              return all(guest_ok(c) for c in s["checks"]) and all(host_ok(h) for h in s["hostHttp"])
+
           machine.start()
           machine.wait_for_unit("multi-user.target")
           booted = machine.succeed("readlink -f /run/current-system").strip()
@@ -86,21 +150,29 @@ let
               machine.succeed("install -d -o student -g users /home/student/nixos")
               machine.copy_from_host("${studentFlake hostPkgs lesson}", "/home/student/nixos/flake.nix")
               machine.copy_from_host("${dir}/start.nix", "/home/student/nixos/configuration.nix")
-              machine.succeed("chown -R student:users /home/student/nixos")
+              for f in home:
+                  machine.copy_from_host(f"${dir}/{f}", f"/home/student/nixos/{f}")
+              machine.succeed("chown -R student:users /home/student/nixos && chmod -R u+w /home/student/nixos")
 
           with subtest("untouched config rebuilds to the identical node"):
-              print(machine.succeed("${rebuild}"))
-              cur = machine.succeed("readlink -f /run/current-system").strip()
+              cur = switch()
               assert cur == booted, f"untouched switch changed the system: {booted} -> {cur}"
 
-          with subtest("student solution"):
-              machine.succeed("install -m 0644 -o student -g users ${dir}/solution.nix /home/student/nixos/configuration.nix")
-              print(machine.succeed("${rebuild}"))
-              cur = machine.succeed("readlink -f /run/current-system").strip()
-              assert cur == "${solutionToplevel}", f"guest built {cur}, host predicted ${solutionToplevel}"
-              ${lib.concatMapStringsSep "\n    " (c: "machine.succeed(${builtins.toJSON c})") checks}
+          for i, s in enumerate(steps, 1):
+              with subtest(f"step {i}: {s['title']}"):
+                  if s["checks"] or s["hostHttp"]:
+                      assert not step_done(s), f"step {i} checks already pass before the step"
+                  if s["solution"]:
+                      machine.succeed(f"install -m 0644 -o student -g users {s['solution']} /home/student/nixos/configuration.nix")
+                      cur = switch()
+                      assert cur == s["toplevel"], f"guest built {cur}, host predicted {s['toplevel']}"
+                  assert step_done(s), f"step {i} checks fail after its solution"
+                  for q in s["questions"]:
+                      answer = machine.succeed(q["answerFrom"]).strip()
+                      assert answer, f"no answer for: {q['prompt']}"
+                      print(f"Q: {q['prompt']}  A: {answer}")
 
-          with subtest("test plumbing survived the switch"):
+          with subtest("test plumbing survived the switches"):
               machine.succeed("systemctl is-active backdoor.service")
               machine.succeed("findmnt /nix/.ro-store")
               machine.succeed("ip -4 addr show eth1 | grep -q 192.168.1.")
@@ -110,7 +182,7 @@ let
     );
 in
 {
-  inherit nixosDemoVM;
+  inherit nixosDemoVM loadLesson;
 
   # For the student's flake: a nixosConfiguration that nixos-rebuild can switch to.
   studentSystem =

@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 260" width="320" height="260" role="img" aria-labelledby="t">
+  <title id="t">A rubber duck, floating</title>
+  <!-- water -->
+  <path d="M0 214 q20 -12 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 V260 H0 Z" fill="#7cc4ef"/>
+  <path d="M0 226 q20 -10 40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0 t40 0" fill="none" stroke="#4ea3d6" stroke-width="3"/>
+  <!-- body -->
+  <path d="M58 150 C58 112 96 98 140 104 C170 108 196 118 226 112 C258 106 276 132 268 160 C258 200 214 218 160 218 C100 218 58 192 58 150 Z" fill="#ffd23f" stroke="#e0a800" stroke-width="4"/>
+  <!-- tail -->
+  <path d="M238 116 C252 98 268 92 282 96 C276 108 270 120 262 132 Z" fill="#ffd23f" stroke="#e0a800" stroke-width="4" stroke-linejoin="round"/>
+  <!-- wing -->
+  <path d="M132 150 C150 132 196 134 214 150 C204 176 162 184 136 170 Z" fill="#ffc300" stroke="#e0a800" stroke-width="3"/>
+  <path d="M150 156 C166 150 186 152 198 158" fill="none" stroke="#e0a800" stroke-width="3" stroke-linecap="round"/>
+  <!-- head -->
+  <circle cx="104" cy="82" r="46" fill="#ffd23f" stroke="#e0a800" stroke-width="4"/>
+  <!-- beak -->
+  <path d="M58 86 C40 84 26 90 22 98 C34 106 52 106 66 100 Z" fill="#ff8c1a" stroke="#d96b00" stroke-width="3" stroke-linejoin="round"/>
+  <path d="M26 97 C38 99 52 99 64 95" fill="none" stroke="#d96b00" stroke-width="2"/>
+  <!-- eye -->
+  <circle cx="96" cy="70" r="9" fill="#1d1d1d"/>
+  <circle cx="99" cy="67" r="3" fill="#ffffff"/>
+  <!-- cheek -->
+  <circle cx="118" cy="96" r="7" fill="#ffab5c" opacity="0.6"/>
+</svg>
