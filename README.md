@@ -6,19 +6,20 @@ edits `~/nixos/configuration.nix` inside the VM and runs `nixos-rebuild
 switch`. Progress is graded by running checks in the VM; nothing is scraped
 from the screen.
 
-Status: **design + spike**. See [DESIGN.md](DESIGN.md).
+Status: **lesson 1 playable**. See [DESIGN.md](DESIGN.md).
 
 ```sh
+nix run .#lesson-1                                   # play lesson 1 (needs KVM; Ctrl-] q quits)
+nix run .#lesson-1 -- --headless                    # smoke test: boot, check, shut down
 nix develop                                         # cargo, rustc, clippy, rust-analyzer, qemu
 cargo test --workspace
-nix build                                           # placeholder TUI binary
 nix build -L .#checks.x86_64-linux.lesson-1         # lesson CI: walk lesson 1 in a VM (needs KVM)
 nix flake check                                     # every lesson
 ```
 
 Layout:
 
-- `crates/nix-tutorial`: host TUI
+- `crates/nix-tutorial`: host TUI (`nixos-duck`; see DESIGN.md §4)
 - `nix/lib.nix`: `nixosDemoVM` (nixosTest wrapper) and `studentSystem`
   (used by the student's flake inside the VM)
 - `nix/modules/tutorial-vm.nix`: our node defaults (store overlay, registry

@@ -116,7 +116,7 @@ let
         # its checks must FAIL before it and PASS after its solution, and the
         # system the guest builds must equal the host's prediction.
         testScript = ''
-          import json, urllib.request
+          import json, socket, time, urllib.request
 
           steps = json.loads(${builtins.toJSON (builtins.toJSON steps)})
           home = json.loads(${builtins.toJSON (builtins.toJSON meta.home)})
@@ -142,8 +142,55 @@ let
           def step_done(s):
               return all(guest_ok(c) for c in s["checks"]) and all(host_ok(h) for h in s["hostHttp"])
 
+          def console_connect():
+              c = socket.socket(socket.AF_UNIX)
+              c.connect(str(machine.state_dir / "student-console.sock"))
+              c.settimeout(0.5)
+              return c
+
+          # Like a real terminal (and the TUI), answer cursor-position requests
+          # (ESC[6n). systemd's getty sizes serial terminals this way: it parks
+          # the cursor at 32766;32766 and expects the clamped position back.
+          console_size = [24, 80]
+
+          def console_expect(c, needle, timeout=60, poke=False):
+              # poke: press Enter every 2 s. Output produced while nobody was
+              # connected is dropped (wait=off), so a fresh prompt must be asked for.
+              buf, end, last_poke = b"", time.time() + timeout, 0.0
+              while time.time() < end:
+                  if poke and time.time() - last_poke > 2:
+                      c.sendall(b"\r")
+                      last_poke = time.time()
+                  try:
+                      chunk = c.recv(4096)
+                  except socket.timeout:
+                      continue
+                  for _ in range(chunk.count(b"\x1b[6n")):
+                      c.sendall(f"\x1b[{console_size[0]};{console_size[1]}R".encode())
+                  buf += chunk
+                  if needle.encode() in buf:
+                      return buf.decode(errors="replace")
+              raise AssertionError(f"console: {needle!r} not seen; got {buf[-500:]!r}")
+
           machine.start()
           machine.wait_for_unit("multi-user.target")
+
+          with subtest("student console: ttyS1 auto-login, sized by the host"):
+              machine.wait_for_unit("serial-getty@ttyS1.service")
+              con = console_connect()
+              # getty/login flush pending input, so type only once the prompt is up.
+              console_expect(con, "student@machine:~]$", poke=True)
+              con.sendall(b"echo DUCK-$(whoami)-$TERM\n")
+              console_expect(con, "DUCK-student-xterm-256color")
+              console_size[:] = [40, 132]
+              machine.succeed("stty -F /dev/ttyS1 rows 40 cols 132")
+              con.sendall(b"stty size\n")
+              console_expect(con, "40 132")
+              con.sendall(b"bash -c 'trap \"echo WINCH \\$(stty size)\" WINCH; sleep 4; sleep 1'\n")
+              time.sleep(1)
+              console_size[:] = [50, 100]
+              machine.succeed("stty -F /dev/ttyS1 rows 50 cols 100")
+              console_expect(con, "WINCH 50 100")
           booted = machine.succeed("readlink -f /run/current-system").strip()
 
           with subtest("host populates ~/nixos (as the TUI will)"):
@@ -177,12 +224,47 @@ let
               machine.succeed("findmnt /nix/.ro-store")
               machine.succeed("ip -4 addr show eth1 | grep -q 192.168.1.")
               machine.succeed("hostname | grep -qx machine")
+              con.sendall(b"echo STILL-$(whoami)\n")
+              console_expect(con, "STILL-student")
         '';
+      }
+    );
+  # What the TUI needs to run a lesson, as JSON. String context is kept, so
+  # the file's closure includes the VM runner (with every step's prebuilt
+  # system registered), the lesson files, and the check tools (e.g. curl).
+  lessonManifest =
+    { system, lesson }:
+    let
+      pkgs = nixpkgs.legacyPackages.${system};
+      dir = lessonDir lesson;
+      meta = loadLesson lesson;
+      test = nixosDemoVM { inherit system lesson; };
+    in
+    pkgs.writeText "nixos-duck-${lesson}.json" (
+      builtins.toJSON {
+        inherit lesson;
+        inherit (meta) title;
+        vm = "${test.config.nodes.machine.system.build.vm}/bin/run-machine-vm";
+        # The node's NICs on test vlans use `-netdev vde,sock=$QEMU_VDE_SOCKET_<n>`;
+        # like the test driver, the TUI runs a vde_switch per vlan.
+        vlans = test.config.nodes.machine.virtualisation.vlans;
+        vdeSwitch = "${pkgs.vde2}/bin/vde_switch";
+        studentFlake = "${studentFlake pkgs lesson}";
+        start = "${dir}/start.nix";
+        home = map (name: {
+          inherit name;
+          path = "${dir}/${name}";
+        }) meta.home;
+        steps = map (s: {
+          inherit (s) title hostHttp questions;
+          text = builtins.readFile "${dir}/${s.text}";
+          checks = s.checks pkgs;
+        }) meta.steps;
       }
     );
 in
 {
-  inherit nixosDemoVM loadLesson;
+  inherit nixosDemoVM loadLesson lessonManifest;
 
   # For the student's flake: a nixosConfiguration that nixos-rebuild can switch to.
   studentSystem =
