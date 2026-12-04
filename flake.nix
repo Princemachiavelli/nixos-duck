@@ -6,7 +6,10 @@
   outputs =
     { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in
     {
@@ -14,9 +17,16 @@
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "nix-tutorial";
           version = "0.1.0";
+          meta.license = pkgs.lib.licenses.bsd3;
           src = pkgs.lib.cleanSource ./.;
           cargoLock.lockFile = ./Cargo.lock;
         };
+      });
+
+      checks = forAll (pkgs: {
+        spike-rebuild = pkgs.testers.runNixOSTest (
+          import ./nix/spike-rebuild.nix { nixpkgsSrc = nixpkgs.outPath; }
+        );
       });
 
       devShells = forAll (pkgs: {

@@ -1,21 +1,27 @@
 # nix-tutorial
 
-A CTF-style guided tour of NixOS: a Rust TUI (ratatui) with lesson text on
-one side and a live QEMU NixOS VM console on the other. Challenges are graded
-by probing the VM's actual state; nothing is scraped from the screen.
+A guided, challenge-style tour of NixOS: a Rust TUI (ratatui) with lesson
+text on one side and a live QEMU NixOS VM console on the other. The student
+edits `~/nixos/configuration.nix` inside the VM and runs `nixos-rebuild
+switch`. Progress is graded by running checks in the VM; nothing is scraped
+from the screen.
 
-Status: **design stage**. See [DESIGN.md](DESIGN.md).
+Status: **design + spike**. See [DESIGN.md](DESIGN.md).
 
 ```sh
-nix develop          # cargo, rustc, clippy, rust-analyzer, qemu
+nix develop                                         # cargo, rustc, clippy, rust-analyzer, qemu
 cargo test --workspace
-nix build            # builds the (placeholder) binaries
+nix build                                           # placeholder TUI binary
+nix build -L .#checks.x86_64-linux.spike-rebuild    # in-guest rebuild+switch spike (needs KVM)
 ```
 
 Layout:
 
 - `crates/nix-tutorial`: host TUI
-- `crates/guest-agent`: root agent inside the VM; owns the virtio-serial port
-- `crates/protocol`: host ↔ agent wire types (NDJSON)
-- `lessons/`: lesson data (markdown + checks + NixOS modules)
-- `nix/`: NixOS modules (instrumentation, VM base)
+- `nix/modules/tutorial-vm.nix`: NixOS module shared by the VM and the
+  guest's own rebuilds (store overlay, backdoor, student user, NIX_PATH)
+- `nix/spike-rebuild.nix`: nixosTest proving that an offline in-guest
+  `nixos-rebuild switch` works
+- `lessons/`: lesson data (`start.nix`, `solution.nix`, steps, checks)
+
+License: BSD-3-Clause.
