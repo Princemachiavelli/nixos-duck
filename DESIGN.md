@@ -3,12 +3,13 @@
 A Rust TUI that gives a guided, challenge-style tour of NixOS. The left pane
 holds the lesson text (markdown), hints and progress. The right pane is a live
 console into a QEMU NixOS VM. There the student edits
-`~/nixos/configuration.nix` and runs `sudo nixos-rebuild switch`. The TUI
+`~/nixos/configuration.nix` and runs
+`sudo nixos-rebuild switch --flake ~/nixos#machine`. The TUI
 grades progress by running checks inside the VM; it never scrapes the screen.
 
 Tags: **[verified]** means it was demonstrated on 2026-12-03, either by the
-spike test in this repo (`nix build .#checks.x86_64-linux.spike-rebuild`) or
-against QEMU 11.1.2 and nixpkgs `c555305` (pinned in `flake.lock`).
+lesson-CI tests in this repo (`nix flake check`) or against QEMU 11.1.2 and
+nixpkgs `c555305` (pinned in `flake.lock`).
 **[spike]** means it is still unproven.
 
 ---
@@ -25,86 +26,99 @@ against QEMU 11.1.2 and nixpkgs `c555305` (pinned in `flake.lock`).
 | Console naming | No preference, so the implementation chooses. |
 | License | BSD-3-Clause. |
 | Nested VMs | If a lesson needs a VM of its own, enable nested KVM (`-cpu host`). |
-| nixosTest | **Build on it for lessons, CI and guest instrumentation, but not for the runtime driver** (§2). |
+| nixosTest | **Build on it:** `nixosDemoVM` wraps it; the student's flake re-evaluates the same test (§1). The Python driver is not used at runtime (§2). |
 
 Retired from the first review: the trust inversion (guest facts are trusted
 now), host-injected `fw_cfg` flags, "no 9p shares + bootloader", the custom
 guest agent and the `protocol` crate (the test backdoor replaces them), and
 the license question.
 
-## 1. What the spike proved
+## 1. `nixosDemoVM`: the nixosTest wrapper
 
-`nix/spike-rebuild.nix` is a `nixosTest` that runs in the build sandbox with
-no network:
+`nix/lib.nix` exports `lib.nixosDemoVM { system, lesson, configuration ? start.nix, defaults ? {} }`,
+which returns `nixpkgs.lib.nixos.evalTest` of a test with:
 
-1. It boots a node with `nix/modules/tutorial-vm.nix`. The host store comes
-   in over **virtiofs** (the nixpkgs default on Linux, not 9p), and the
-   writable overlay sits on the VM disk [verified].
-2. The host copies the lesson's `start.nix` into
-   `/home/student/nixos/configuration.nix` through the test backdoor, owned
-   by `student` [verified].
-3. The student writes the solution and runs `sudo nixos-rebuild switch` as
-   `student`. It finishes in **≈18 s** with **nothing to build**:
-   `/run/current-system` is byte-for-byte the toplevel that the host predicted
-   [verified].
-4. The backdoor and the store mounts survive the switch [verified].
-5. After a reboot, the home config and `/nix/var/nix/profiles/system` (the
-   student's generation) persist. But direct kernel boot starts the
-   **original** system again, so `hello` is missing [verified]. See §5.
+- `defaults` = `nix/modules/tutorial-vm.nix` (our changes to nixosTest's
+  default node config) + the caller's `defaults`. It is applied to every node.
+- `nodes.machine` = the student's `configuration` + an optional hidden
+  `lessons/<l>/node.nix` (lesson plumbing the student shouldn't see).
+- `node.specialArgs` = `tutorialSrc` (this flake's `self`) and `nixpkgsSrc`.
+- A lesson-CI `testScript` that does what the TUI will do.
 
-Pitfalls the spike found, now handled in the code:
+Each `lessons/<l>/` becomes `checks.<system>.lesson-<l>`.
 
-- `"${pkgs.path}"` copies all of nixpkgs into the store under a new name. In
-  the guest that filled the 1 GiB disk (ENOSPC). On the host it produced a
-  different toplevel (`0sidbx…` vs `md5if…`). Use `toString pkgs.path` in
-  `nix.nixPath`, and use the flake input's `outPath` wherever a store
-  reference is needed [verified].
-- A guest-side eval defaults to GRUB, so `switch` failed in `grub-install`.
-  Set `boot.loader.grub.enable = false` (direct boot) [verified].
-- Test nodes set `system.switch.enable` to false. The tutorial module turns it
-  back on [verified].
-- Test instrumentation sets `networking.defaultGateway`/`nameservers` to null
-  and `vm.panic_on_oom = 2`. The tutorial module overrides them so the student
-  gets internet, and a rebuild that runs out of memory doesn't panic the VM
-  [verified in config; internet not exercised in the sandbox].
-- `memorySize` is raised to 4096 MiB (from 1024) and `diskSize` to 8 GiB
-  (sparse).
+### How the student rebuilds without breaking the node
 
-## 2. How nixosTest fits
+**The guest re-evaluates the whole test.** The host writes `~/nixos/flake.nix`
+(from `nix/student-flake.nix`) next to the lesson's `start.nix`:
 
-**Use:**
-- **Instrumentation.** `tutorial-vm.nix` imports `qemu-vm.nix` and
-  `test-instrumentation.nix`. That gives the root **backdoor shell on
-  `hvc0`**, with base64-framed `execute` (`cmd | (base64 -w0; echo)` and
-  then `echo ${PIPESTATUS[0]}`). It is our probe channel, and it replaces the
-  custom guest agent.
-- **Lesson CI.** Each lesson becomes a `runNixOSTest` check exactly like the
-  spike. It boots the start state, writes `solution.nix` into home, switches
-  offline (the solution's toplevel is pre-registered via `additionalPaths`),
-  and runs the lesson's checks with `machine.succeed`. `nix flake check`
-  covers every lesson.
-- **Multi-machine lessons later.** nixosTest's vlans can come in once
-  single-node lessons work.
+```nix
+inputs.tutorial.url = "tutorial";            # → this flake's source, already in /nix/store
+outputs = { tutorial, ... }: {
+  nixosConfigurations.machine = tutorial.lib.studentSystem {
+    system = "x86_64-linux"; lesson = "apache";
+    configuration = ./configuration.nix;     # the only file the student edits
+  };
+};
+```
 
-**Don't use:**
-- **The Python test driver at runtime.** Its interactive console
-  (`shell_interact`) is deprecated and line-based, and it would put Python in
-  the loop. Its job is assertions, not teaching.
-- **The test node's toplevel as the student's VM.** The framework adds
-  modules (hostname `machine`, a vlan `eth1`, and others) that the student's
-  rebuild doesn't include, so the first switch would tear them down. The spike
-  saw `stopping network-addresses-eth1` [verified]. Instead, the runtime VM
-  is **the same evaluation the guest performs**:
+`studentSystem` is just `{ config = (nixosDemoVM { … }).config.nodes.machine; }`.
+`sudo nixos-rebuild switch --flake ~/nixos#machine` therefore builds the full
+test node: test instrumentation, qemu-vm, vlan networking, hostname,
+`defaults`, lesson `node.nix`, and the student's Apache. It is evaluated from
+the same store sources the host used. The student can't drop the VM plumbing
+by editing `configuration.nix`, because it isn't in that file.
 
-  ```nix
-  (import "${nixpkgs}/nixos/lib/eval-config.nix" {
-    modules = [ "${tutorialModules}/tutorial-vm.nix" lesson.start ];
-  }).config.system.build.vm
-  ```
+Verified by `checks.x86_64-linux.lesson-apache`, which runs offline in the
+build sandbox [verified 2026-12-03]:
 
-  An untouched home config then rebuilds to a no-op, and only the student's
-  edits show up as changes. [spike: assert that the start toplevel is equal
-  in a lesson-CI test]
+| Step | Result |
+|---|---|
+| Host-side eval of the student flake vs. the test node | identical `.drv` |
+| Untouched `~/nixos` → `nixos-rebuild switch --flake` | `/run/current-system` unchanged (≈13 s) |
+| `configuration.nix` with `services.httpd` → switch | toplevel = host prediction; `httpd` active; `curl localhost` OK (≈8 s) |
+| After the switch | backdoor active, `/nix/.ro-store` mounted, `eth1` has 192.168.1.x, hostname `machine` |
+
+Making it work offline:
+
+- **Registration.** The node's `virtualisation.additionalPaths = [ self
+  nixpkgs solutionToplevel ]` registers these in the guest's Nix DB. Nothing
+  is copied, because the store is shared. Only the VM runner reads this list,
+  so it doesn't affect the toplevel.
+- **Registry.** Flake *inputs* resolve through `nix.settings.flake-registry`
+  (the global registry, fetched from GitHub by default), not through
+  `/etc/nix/registry.json`. Guest Nix 2.35 failed with "cannot find flake
+  'flake:tutorial'". The module therefore points `flake-registry` at a store
+  JSON that pins `tutorial` and `nixpkgs` [verified].
+- **No copying.** Pass `self.outPath`/`nixpkgs.outPath` (strings with store
+  context), never `"${pkgs.path}"` (that copies nixpkgs under a new name,
+  which overflowed the disk and changed the toplevel) [verified].
+- **Switch support.** `system.switch.enable = true` (nixosTest turns it off)
+  and `boot.loader.grub.enable = false` (direct boot; GRUB install failed)
+  [verified].
+- **Learner-friendly overrides.** Gateway and DNS are restored, and
+  `vm.panic_on_oom = 0`. Memory is 4 GiB, and the disk is 8 GiB with the
+  overlay upper on it.
+
+### Earlier spike findings (still true)
+
+- The host store comes in over **virtiofs**, with a writable overlay on the
+  VM disk.
+- After a reboot, `~/nixos` and `/nix/var/nix/profiles/system` persist, but
+  direct kernel boot starts the **original** node again (§5).
+
+## 2. Where nixosTest is and isn't used
+
+**Used:** the node definition (`nixosDemoVM`), instrumentation (the root
+backdoor on `hvc0` is the probe channel, so there is no custom guest agent),
+and lesson CI. Later, multi-node lessons via vlans: the student's rebuild
+re-evaluates the whole test, so the other nodes' addresses and `/etc/hosts`
+stay consistent.
+
+**Not used:** the Python driver at runtime. The TUI runs the node's VM
+(`(nixosDemoVM {…}).config.nodes.machine.system.build.vm`, or the driver's
+start script) itself, and speaks the backdoor protocol (`cmd | (base64 -w0;
+echo)`, then `echo ${PIPESTATUS[0]}`) directly.
 
 ## 3. Lesson format
 
@@ -112,11 +126,12 @@ A lesson is a directory, exposed through the flake as a nixosTest-style module
 with extra `tutorial.*` metadata:
 
 ```
-lessons/03-nginx/
+lessons/apache/
   start.nix        # copied to ~/nixos/configuration.nix
   solution.nix     # CI only (and an optional "show me" escape hatch)
-  steps/01.md …    # lesson text + hints
-  lesson.nix       # { title, steps = [ { text, hints, checks } ] }
+  node.nix         # optional hidden lesson plumbing, merged into the node
+  steps/01.md …    # lesson text + hints (TODO)
+  lesson.nix       # { title; checks = pkgs: [ "shell cmd" … ]; }  (steps: TODO)
 ```
 
 A check is a shell command that runs as root through the backdoor, with an
@@ -138,7 +153,7 @@ an extra kind.
 ## 4. Runtime architecture
 
 ```
- host: nix-tutorial (tokio)                          guest (eval-config VM)
+ host: nix-tutorial (tokio)                          guest (nixosDemoVM node)
  ┌────────────────────────────┐  console.sock       ┌─────────────────────────┐
  │ console task  bytes ⇄ vt100├──── hvc1 (virtcon) ─►│ getty, autologin student│
  │ probe task  backdoor proto ├──── hvc0 (virtcon) ─►│ root backdoor shell     │
@@ -208,7 +223,7 @@ No `portable-pty` (the console is a socket) and no guest-agent crate.
 
 1. The `hvc1` student console and resize through the backdoor (§4).
 2. Re-activation on boot (§5).
-3. Asserting in CI that the start toplevel is equal (§2).
+3. ~~Asserting in CI that the start toplevel is equal~~: done in `nixosDemoVM`'s testScript.
 4. Internet inside the VM, exercised outside the sandbox (DNS through slirp
    `10.0.2.3`).
 5. A nested-KVM lesson: is `-cpu host` plus `kvm_amd`/`kvm_intel` `nested=1`
@@ -217,11 +232,11 @@ No `portable-pty` (the console is a socket) and no guest-agent crate.
 ## 7. Milestones
 
 0. ~~Spike: in-guest rebuild + switch with the host store~~ **done**.
-1. Runtime VM from eval-config. `hvc1` console and resize spike. Re-activation
-   on boot.
+1. ~~`nixosDemoVM` + student flake~~ **done**. Next: `hvc1` console and
+   resize spike, and re-activation on boot.
 2. TUI: console pane (socket ⇄ vt100, key encoder, prefix), lesson pane, QMP
    lifecycle, reset.
 3. Lesson loader + check runner over the backdoor + lesson-CI generator.
-   Port the spike to the first real lesson.
+   Steps and hints in `lesson.nix`.
 4. Three or four lessons: packages, a service (nginx), users, generations and
    rollback.

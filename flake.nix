@@ -1,5 +1,5 @@
 {
-  description = "nix-tutorial: CTF-style guided tour of NixOS in a TUI-driven QEMU VM";
+  description = "nix-tutorial: guided tour of NixOS in a TUI-driven QEMU VM";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -23,11 +23,22 @@
         };
       });
 
-      checks = forAll (pkgs: {
-        spike-rebuild = pkgs.testers.runNixOSTest (
-          import ./nix/spike-rebuild.nix { nixpkgsSrc = nixpkgs.outPath; }
-        );
-      });
+      # nixosDemoVM / studentSystem. Also consumed *inside* the VM by the
+      # student's ~/nixos/flake.nix (via the `tutorial` registry entry).
+      lib = import ./nix/lib.nix { inherit self nixpkgs; };
+
+      # One lesson-CI nixosTest per lessons/<name>/.
+      checks = forAll (
+        pkgs:
+        nixpkgs.lib.mapAttrs' (lesson: _: {
+          name = "lesson-${lesson}";
+          value =
+            (self.lib.nixosDemoVM {
+              inherit lesson;
+              system = pkgs.stdenv.hostPlatform.system;
+            }).config.test;
+        }) (nixpkgs.lib.filterAttrs (_: t: t == "directory") (builtins.readDir ./lessons))
+      );
 
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {

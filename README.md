@@ -12,16 +12,17 @@ Status: **design + spike**. See [DESIGN.md](DESIGN.md).
 nix develop                                         # cargo, rustc, clippy, rust-analyzer, qemu
 cargo test --workspace
 nix build                                           # placeholder TUI binary
-nix build -L .#checks.x86_64-linux.spike-rebuild    # in-guest rebuild+switch spike (needs KVM)
+nix build -L .#checks.x86_64-linux.lesson-apache    # lesson CI: in-guest flake rebuild+switch (needs KVM)
 ```
 
 Layout:
 
 - `crates/nix-tutorial`: host TUI
-- `nix/modules/tutorial-vm.nix`: NixOS module shared by the VM and the
-  guest's own rebuilds (store overlay, backdoor, student user, NIX_PATH)
-- `nix/spike-rebuild.nix`: nixosTest proving that an offline in-guest
-  `nixos-rebuild switch` works
+- `nix/lib.nix`: `nixosDemoVM` (nixosTest wrapper) and `studentSystem`
+  (used by the student's flake inside the VM)
+- `nix/modules/tutorial-vm.nix`: our node defaults (store overlay, registry
+  pins, switch support, student user)
+- `nix/student-flake.nix`: template for `~/nixos/flake.nix` in the guest
 - `lessons/`: lesson data (`start.nix`, `solution.nix`, steps, checks)
 
 License: BSD-3-Clause.
