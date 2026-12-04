@@ -67,6 +67,23 @@ in
   # Direct kernel boot: there is no bootloader to install on switch.
   boot.loader.grub.enable = false;
 
+  # The student's console: a second 16550 serial port (ttyS1) with an
+  # auto-login getty, on a unix socket the TUI connects to. A fixed ISA index
+  # is used because QEMU applies these options *before* the test driver's.
+  # A second virtconsole or a plain `-serial` would therefore take hvc0 or
+  # ttyS0 from the backdoor or the journal console. The TUI sets the pane size
+  # through the backdoor: `stty -F /dev/ttyS1 rows R cols C` (SIGWINCH).
+  virtualisation.qemu.options = [
+    "-chardev socket,id=duckconsole,path=$TMPDIR/student-console.sock,server=on,wait=off"
+    "-device isa-serial,chardev=duckconsole,index=1"
+  ];
+  services.getty.autologinUser = "student";
+  # Pull the instance in without defining it: an instance drop-in would be
+  # named overrides.conf too and shadow the template's, which carries NixOS's
+  # agetty ExecStart (systemd then falls back to upstream's /usr/bin/agetty).
+  systemd.targets.getty.wants = [ "serial-getty@ttyS1.service" ];
+  systemd.services."serial-getty@".environment.TERM = "xterm-256color";
+
   users.users.student = {
     isNormalUser = true;
     extraGroups = [ "wheel" ];
